@@ -58,6 +58,12 @@ vi.mock("../superDebug", () => ({
 	callCrt: vi.fn(),
 	successCrt: vi.fn(),
 	executeCrt: vi.fn(),
+	trace: vi.fn(),
+	startPerfTimer: vi.fn(() => vi.fn(() => ({ totalMs: 0, fileReadMs: 0, astMs: 0, fallbackMs: 0 }))),
+	logPerf: vi.fn(),
+	recordCrtCall: vi.fn(),
+	recordCrtSuccess: vi.fn(),
+	recordCrtError: vi.fn(),
 }))
 
 // ---------------------------------------------------------------------------

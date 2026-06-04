@@ -29,6 +29,8 @@ vi.mock("../superDebug", () => ({
 	info: vi.fn(),
 	successCrt: vi.fn(),
 	error: vi.fn(),
+	trace: vi.fn(),
+	logError: vi.fn(),
 }))
 
 // ---------------------------------------------------------------------------

@@ -17,7 +17,21 @@ import { resolveFileSource } from "./sources/file"
 import { resolveTerminalSource } from "./sources/terminal"
 import { resolveToolSource } from "./sources/tool"
 import type { Task } from "../../task/Task"
-import { info, warn, error as logError, callCrt, logCrt, successCrt, executeCrt } from "./superDebug"
+import {
+	info,
+	warn,
+	error as logError,
+	callCrt,
+	logCrt,
+	successCrt,
+	executeCrt,
+	trace,
+	startPerfTimer,
+	logPerf,
+	recordCrtCall,
+	recordCrtSuccess,
+	recordCrtError,
+} from "./superDebug"
 
 // ─── Public Types ───────────────────────────────────────────────────────────
 
@@ -68,23 +82,55 @@ export async function resolveRef(refMeta: ContentRefParams, task: Task): Promise
 		hasTransform: !!refMeta.transform,
 	})
 
+	// Performance timer for the entire resolveRef call
+	const stopPerf = startPerfTimer()
+
 	// Resolve all refs with graceful fallback per ref
 	const resolved: SelectorResult[] = []
-	const errors: Array<{ ref: ContentRef; error: string }> = []
+	const errors: Array<{ ref: ContentRef; error: string; resolutionPath: string }> = []
 	for (const ref of refs) {
+		// Record session counter for each ref
+		recordCrtCall(ref.source)
+
 		try {
 			const result = await resolveSingleRef(ref, task)
 			resolved.push(result)
+			recordCrtSuccess(ref.source, result.method)
 		} catch (err) {
 			const errMsg = `ref=${ref.source}:${ref.ref} — ${err instanceof Error ? err.message : String(err)}`
-			errors.push({ ref, error: errMsg })
-			logError("RESOLVE_REF", `Failed to resolve ${errMsg}`)
+			const resolutionPath = buildResolutionPath(ref)
+			errors.push({ ref, error: errMsg, resolutionPath })
+			recordCrtError(ref.source)
+
+			// Extended error logging with full ContentRef
+			logError("RESOLVE_REF", `Failed to resolve ${errMsg}`, {
+				ContentRef: {
+					source: ref.source,
+					ref: ref.ref,
+					focus: ref.focus,
+					selector: ref.selector,
+					startAnchor: ref.startAnchor,
+					endAnchor: ref.endAnchor,
+					startLine: ref.startLine,
+					endLine: ref.endLine,
+					contextType: ref.contextType,
+				},
+				ResolutionPath: resolutionPath,
+			})
 		}
 	}
 
+	// Log performance timing
+	const perfTiming = stopPerf({ fileReadMs: 0, astMs: 0, fallbackMs: 0 })
+	logPerf(perfTiming, "RESOLVE_REF")
+
 	if (resolved.length === 0) {
-		const errMsg = `All ${refs.length} ref(s) failed to resolve. First error: ${errors[0]?.error || "unknown"}`
-		logError("RESOLVE_REF", errMsg, { errorCount: errors.length })
+		const firstError = errors[0]
+		const errMsg = `All ${refs.length} ref(s) failed to resolve. First error: ${firstError?.error || "unknown"}`
+		logError("RESOLVE_REF", errMsg, {
+			errorCount: errors.length,
+			firstResolutionPath: firstError?.resolutionPath || "unknown",
+		})
 		throw new Error(errMsg)
 	}
 
@@ -94,7 +140,10 @@ export async function resolveRef(refMeta: ContentRefParams, task: Task): Promise
 			"RESOLVE_REF",
 			`${errors.length}/${refs.length} ref(s) failed, using ${resolved.length} resolved fragment(s)`,
 			{
-				errors: errors.map((e) => e.error),
+				errors: errors.map((e) => ({
+					error: e.error,
+					resolutionPath: e.resolutionPath,
+				})),
 			},
 		)
 	}
@@ -112,6 +161,7 @@ export async function resolveRef(refMeta: ContentRefParams, task: Task): Promise
 			contentLength: (transformed.joined ?? transformed.contents[0] ?? "").length,
 			confidence,
 			methods: resolved.map((r) => r.method),
+			perfMs: perfTiming.totalMs,
 		},
 	)
 
@@ -143,8 +193,58 @@ async function resolveSingleRef(ref: ContentRef, task: Task): Promise<SelectorRe
 	}
 }
 
+// ─── Resolution Path Helper ─────────────────────────────────────────────────
+
 /**
- * Resolve all {{ref:...}} markers within a single string.
+ * Build a human-readable resolution path description from a ContentRef.
+ * Shows which priorities were available and which were skipped.
+ */
+function buildResolutionPath(ref: ContentRef): string {
+	const parts: string[] = []
+
+	// Priority 1: startLine
+	if (ref.startLine != null) {
+		parts.push(`Priority 1 (startLine=${ref.startLine}) → used`)
+	} else {
+		parts.push("Priority 1 (startLine) → skipped")
+	}
+
+	// Priority 2: AST (vscode DocumentSymbolProvider)
+	if (ref.source === "file" && ref.focus) {
+		parts.push(`Priority 2 (AST focus="${ref.focus}") → attempted`)
+	} else {
+		parts.push("Priority 2 (AST) → skipped")
+	}
+
+	// Priority 3: Anchor pair
+	if (ref.startAnchor) {
+		parts.push(`Priority 3 (startAnchor) → used (endAnchor=${ref.endAnchor ? "yes" : "no"})`)
+	} else {
+		parts.push("Priority 3 (startAnchor) → skipped")
+	}
+
+	// Priority 4: Selector
+	if (ref.selector) {
+		parts.push("Priority 4 (selector) → used")
+	} else {
+		parts.push("Priority 4 (selector) → skipped")
+	}
+
+	// Priority 5: Focus (regex AST fallback)
+	if (ref.focus) {
+		parts.push(`Priority 5 (focus="${ref.focus}") → regex AST attempted`)
+	} else {
+		parts.push("Priority 5 (focus) → skipped")
+	}
+
+	return parts.join(", ")
+}
+
+// ─── Inline Ref Resolution ──────────────────────────────────────────────────
+
+/**
+ * Resolve all Проблема в том, что apply_diff не может найти точное совпадение из-за предыдущих изменений. Нужно использовать write_to_file для полной перезаписи index.ts, так как файл уже сильно изменён:
+{} markers within a single string.
  * Pattern: {{ref:source=chat,ref=-1,startAnchor=...,endAnchor=...}}
  */
 export async function resolveInlineRefs(text: string, task: Task): Promise<string> {
@@ -170,6 +270,9 @@ export async function resolveInlineRefs(text: string, task: Task): Promise<strin
 	for (let i = markers.length - 1; i >= 0; i--) {
 		const { match, paramsStr, index } = markers[i]
 
+		// Trace: log the raw marker
+		trace("INLINE_REFS", `marker="${match}"`)
+
 		const params: Record<string, string> = {}
 		for (const part of paramsStr.split(",")) {
 			const eqIdx = part.indexOf("=")
@@ -177,23 +280,67 @@ export async function resolveInlineRefs(text: string, task: Task): Promise<strin
 			params[part.slice(0, eqIdx).trim()] = part.slice(eqIdx + 1).trim()
 		}
 
+		// Trace: log parsed params
+		trace("INLINE_REFS", `parsed params: ${paramsStr}`)
+
+		const contentRef: ContentRef = {
+			source: (params.source || "chat") as ContentRef["source"],
+			ref: params.ref || "-1",
+			startAnchor: params.startAnchor || undefined,
+			endAnchor: params.endAnchor || undefined,
+			selector: params.selector || undefined,
+		}
+
+		// Trace: log the built ContentRef
+		trace(
+			"INLINE_REFS",
+			`ContentRef built: ${JSON.stringify({
+				source: contentRef.source,
+				ref: contentRef.ref,
+				focus: contentRef.focus,
+				startLine: contentRef.startLine,
+				selector: contentRef.selector,
+				startAnchor: contentRef.startAnchor,
+				endAnchor: contentRef.endAnchor,
+			})}`,
+		)
+
 		try {
-			const content = await resolveRef(
-				{
-					ref: {
-						source: (params.source || "chat") as any,
-						ref: params.ref || "-1",
-						startAnchor: params.startAnchor || undefined,
-						endAnchor: params.endAnchor || undefined,
-						selector: params.selector || undefined,
-					},
-				},
-				task,
+			const content = await resolveRef({ ref: contentRef }, task)
+
+			// Trace: log success
+			trace(
+				"INLINE_REFS",
+				`resolved successfully: contentLength=${content.content.length}, confidence=${content.confidence.toFixed(2)}`,
 			)
 
 			result = result.slice(0, index) + content.content + result.slice(index + match.length)
 		} catch (err) {
-			logError("INLINE_REFS", `Failed to resolve inline ref: ${match}`, { error: String(err) })
+			const errObj = err instanceof Error ? err : new Error(String(err))
+			const resolutionPath = buildResolutionPath(contentRef)
+
+			// Extended error logging with full ContentRef and resolution path
+			logError("INLINE_REFS", `Failed to resolve inline ref: ${match}`, {
+				ContentRef: {
+					source: contentRef.source,
+					ref: contentRef.ref,
+					focus: contentRef.focus,
+					selector: contentRef.selector,
+					startAnchor: contentRef.startAnchor,
+					endAnchor: contentRef.endAnchor,
+					startLine: contentRef.startLine,
+					endLine: contentRef.endLine,
+				},
+				ResolutionPath: resolutionPath,
+				error: errObj.message,
+			})
+
+			// Trace: log failure details
+			trace("INLINE_REFS", `FAILED to resolve: ${match}`, {
+				error: errObj.message,
+				resolutionPath,
+			})
+
 			console.error(`[CRT] Failed to resolve inline ref: ${match}`, err)
 		}
 	}
@@ -201,7 +348,8 @@ export async function resolveInlineRefs(text: string, task: Task): Promise<strin
 }
 
 /**
- * Recursively scan an object (or array/string) and resolve any {{ref:...}} markers.
+ * Recursively scan an object (or array/string) and resolve any Проблема в том, что apply_diff не может найти точное совпадение из-за предыдущих изменений. Нужно использовать write_to_file для полной перезаписи index.ts, так как файл уже сильно изменён:
+{} markers.
  */
 export async function resolveInlineRefsInObject(obj: any, task: Task): Promise<any> {
 	if (!obj) {

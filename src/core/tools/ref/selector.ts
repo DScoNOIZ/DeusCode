@@ -13,7 +13,7 @@
 
 import * as path from "path"
 import type { ContentRef } from "../../../shared/tools"
-import { info, successCrt } from "./superDebug"
+import { info, successCrt, trace, error as logError } from "./superDebug"
 
 // ─── Public Types ───────────────────────────────────────────────────────────
 
@@ -1074,21 +1074,39 @@ export async function resolveContentRef(
 		`resolveContentRef: sourceId="${sourceId}", sourceLength=${source.length}, startAnchor=${!!ref.startAnchor}, selector=${!!ref.selector}, focus=${!!ref.focus}, startLine=${ref.startLine}`,
 	)
 
+	// Trace: log full ContentRef at entry
+	trace(
+		"CONTENT_REF",
+		`ContentRef: ${JSON.stringify({
+			source: ref.source,
+			ref: ref.ref,
+			focus: ref.focus,
+			selector: ref.selector,
+			startAnchor: ref.startAnchor,
+			endAnchor: ref.endAnchor,
+			startLine: ref.startLine,
+			endLine: ref.endLine,
+			contextType: ref.contextType,
+		})}`,
+	)
+
 	// Priority 1: Line numbers (file source only)
 	if (ref.source === "file" && ref.startLine != null) {
+		trace("CONTENT_REF", `Priority 1: using startLine=${ref.startLine}, endLine=${ref.endLine}`)
 		const result = resolveLineRange(sourceId, source, ref.startLine, ref.endLine)
 		successCrt("CONTENT_REF", `resolved line range for "${sourceId}"`, {
 			startLine: ref.startLine,
 			endLine: ref.endLine,
 			contentLength: result.content.length,
 		})
+		trace("CONTENT_REF", `Priority 1 result: contentLength=${result.content.length}, confidence=${result.confidence}`)
 		return result
 	}
+	trace("CONTENT_REF", "Priority 1: skipped (no startLine or not file source)")
 
 	// Priority 2: AST-driven focus expansion (vscode DocumentSymbolProvider)
-	// Only for file sources where we have a file path and focus keyword.
 	if (ref.source === "file" && ref.focus) {
-		// Resolve the absolute file path from ref.ref + cwd
+		trace("CONTENT_REF", `Priority 2: attempting AST focus="${ref.focus}"`)
 		const resolvedCwd = cwd || process.cwd()
 		const filePath = path.resolve(resolvedCwd, ref.ref)
 
@@ -1109,29 +1127,50 @@ export async function resolveContentRef(
 				endLine: astResult.endLine,
 				contentLength: result.content.length,
 			})
+			trace("CONTENT_REF", `Priority 2 result: AST resolved, lines ${astResult.startLine}-${astResult.endLine}, contentLength=${result.content.length}`)
 			return result
 		}
 
-		// AST fallback: vscode API not available — continue to regex-based focus / selector
 		info(
 			"CONTENT_REF",
 			`focus "${ref.focus}" vscode AST resolution unavailable (likely headless), falling back to regex AST`,
 		)
+		trace("CONTENT_REF", `Priority 2: AST unavailable, falling back to regex`)
+	} else {
+		trace("CONTENT_REF", "Priority 2: skipped (not file source or no focus)")
 	}
 
 	// Priority 3: Anchor pair
 	if (ref.startAnchor) {
-		return resolveAnchorPair(sourceId, source, ref.startAnchor, ref.endAnchor, options)
+		trace("CONTENT_REF", `Priority 3: using startAnchor (endAnchor=${!!ref.endAnchor})`)
+		try {
+			const result = resolveAnchorPair(sourceId, source, ref.startAnchor, ref.endAnchor, options)
+			trace("CONTENT_REF", `Priority 3 result: method=${result.method}, confidence=${result.confidence}, contentLength=${result.content.length}`)
+			return result
+		} catch (err) {
+			trace("CONTENT_REF", `Priority 3 FAILED: ${err instanceof Error ? err.message : String(err)}`)
+			throw err
+		}
 	}
+	trace("CONTENT_REF", "Priority 3: skipped (no startAnchor)")
 
 	// Priority 4: Full selector
 	if (ref.selector) {
-		return resolveSelector(sourceId, source, ref.selector, options)
+		trace("CONTENT_REF", `Priority 4: using selector`)
+		try {
+			const result = resolveSelector(sourceId, source, ref.selector, options)
+			trace("CONTENT_REF", `Priority 4 result: method=${result.method}, confidence=${result.confidence}, contentLength=${result.content.length}`)
+			return result
+		} catch (err) {
+			trace("CONTENT_REF", `Priority 4 FAILED: ${err instanceof Error ? err.message : String(err)}`)
+			throw err
+		}
 	}
+	trace("CONTENT_REF", "Priority 4: skipped (no selector)")
 
-	// Priority 5: Focus keyword (regex-based AST auto-expansion с fallback на selector)
+	// Priority 5: Focus keyword (regex-based AST auto-expansion with selector fallback)
 	if (ref.focus) {
-		// Пробуем AST-расширение (точный структурный поиск)
+		trace("CONTENT_REF", `Priority 5: attempting regex AST focus="${ref.focus}"`)
 		const focusResult = resolveFocus(source, ref.focus)
 		if (focusResult) {
 			const result: SelectorResult = {
@@ -1149,16 +1188,39 @@ export async function resolveContentRef(
 				endLine: focusResult.endLine,
 				contentLength: result.content.length,
 			})
+			trace("CONTENT_REF", `Priority 5 result: regex AST resolved, lines ${focusResult.startLine}-${focusResult.endLine}, contentLength=${result.content.length}`)
 			return result
 		}
 
-		// Fallback: если AST не смог определить границы — используем обычный selector search
 		info("CONTENT_REF", `focus "${ref.focus}" AST resolution failed, falling back to selector matching`)
-		return resolveSelector(sourceId, source, ref.focus, options)
+		trace("CONTENT_REF", `Priority 5: regex AST failed, falling back to selector matching`)
+		try {
+			const result = resolveSelector(sourceId, source, ref.focus, options)
+			trace("CONTENT_REF", `Priority 5 fallback result: method=${result.method}, confidence=${result.confidence}`)
+			return result
+		} catch (err) {
+			trace("CONTENT_REF", `Priority 5 fallback FAILED: ${err instanceof Error ? err.message : String(err)}`)
+			throw err
+		}
 	}
+	trace("CONTENT_REF", "Priority 5: skipped (no focus)")
 
-	// No matching strategy specified
-	throw new Error(
-		`ContentRef for "${sourceId}" must specify at least one of: startAnchor, selector, focus, or startLine`,
-	)
+	// No matching strategy specified — extended error logging
+	const errorMsg = `ContentRef for "${sourceId}" must specify at least one of: startAnchor, selector, focus, or startLine`
+	logError("CONTENT_REF", errorMsg, {
+		ContentRef: {
+			source: ref.source,
+			ref: ref.ref,
+			focus: ref.focus,
+			selector: ref.selector,
+			startAnchor: ref.startAnchor,
+			endAnchor: ref.endAnchor,
+			startLine: ref.startLine,
+			endLine: ref.endLine,
+			contextType: ref.contextType,
+		},
+		ResolutionPath: "All priorities skipped — no matching strategy specified",
+	})
+	trace("CONTENT_REF", `ALL PRIORITIES SKIPPED — no matching strategy in ContentRef`)
+	throw new Error(errorMsg)
 }
