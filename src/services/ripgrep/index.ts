@@ -43,7 +43,7 @@ rel/path/to/helper.ts
 │  let result = 0;
 │  for (let i = 0; i < input; i++) {
 │    // TODO: Optimize this function for performance
-│    result += Math.pow(i, 2);
+│    result += i * i;
 │  }
 │----
 */

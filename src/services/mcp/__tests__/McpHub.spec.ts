@@ -86,12 +86,18 @@ vi.mock("vscode", () => ({
 			return task(progress, cancellationToken)
 		}),
 	},
+	Uri: {
+		file: vi.fn().mockReturnValue({ fsPath: "/mock/path" }),
+		parse: vi.fn().mockReturnValue({}),
+		joinPath: vi.fn().mockReturnValue({ fsPath: "/mock/joined/path" }),
+	},
 	ProgressLocation: {
 		Notification: 15,
 	},
 	Disposable: {
 		from: vi.fn(),
 	},
+	RelativePattern: vi.fn().mockImplementation((base, pattern) => ({ base, pattern })),
 }))
 vi.mock("fs/promises")
 vi.mock("../../../core/webview/ClineProvider")

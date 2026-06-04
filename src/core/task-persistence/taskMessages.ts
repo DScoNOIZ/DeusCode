@@ -47,10 +47,20 @@ export type SaveTaskMessagesOptions = {
 	messages: ClineMessage[]
 	taskId: string
 	globalStoragePath: string
+	/**
+	 * Pre-serialized JSON string. When provided, `messages` is ignored for
+	 * serialization and this string is written directly (avoids redundant
+	 * JSON.stringify via LazyJsonSerializer).
+	 */
+	preSerialized?: string
 }
 
-export async function saveTaskMessages({ messages, taskId, globalStoragePath }: SaveTaskMessagesOptions) {
+export async function saveTaskMessages({ messages, taskId, globalStoragePath, preSerialized }: SaveTaskMessagesOptions) {
 	const taskDir = await getTaskDirectoryPath(globalStoragePath, taskId)
 	const filePath = path.join(taskDir, GlobalFileNames.uiMessages)
-	await safeWriteJson(filePath, messages)
+	if (preSerialized !== undefined) {
+		await safeWriteJson(filePath, preSerialized, { rawString: true })
+	} else {
+		await safeWriteJson(filePath, messages)
+	}
 }

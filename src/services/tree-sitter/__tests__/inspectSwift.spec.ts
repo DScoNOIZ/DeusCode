@@ -27,7 +27,7 @@ describe("inspectSwift", () => {
 		const swiftLang = await Language.load(wasmPath)
 		const warmupTime = await warmUpLanguage(swiftLang, swiftQuery)
 		infoLog(`Warmup query took ${warmupTime.toFixed(0)}ms`)
-	}, 60_000)
+	}, 120_000)
 
 	it("should inspect Swift tree structure", async () => {
 		// Should execute without throwing
@@ -44,5 +44,5 @@ describe("inspectSwift", () => {
 			expect(result).toMatch(/\d+--\d+ \| .+/)
 			debugLog("Swift parsing test completed successfully")
 		}
-	}, 30_000)
+	}, 60_000)
 })

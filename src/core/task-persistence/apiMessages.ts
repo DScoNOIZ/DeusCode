@@ -110,12 +110,19 @@ export async function saveApiMessages({
 	messages,
 	taskId,
 	globalStoragePath,
+	preSerialized,
 }: {
 	messages: ApiMessage[]
 	taskId: string
 	globalStoragePath: string
+	/** Pre-serialized JSON string to write directly (avoids redundant serialization). */
+	preSerialized?: string
 }) {
 	const taskDir = await getTaskDirectoryPath(globalStoragePath, taskId)
 	const filePath = path.join(taskDir, GlobalFileNames.apiConversationHistory)
-	await safeWriteJson(filePath, messages)
+	if (preSerialized !== undefined) {
+		await safeWriteJson(filePath, preSerialized, { rawString: true })
+	} else {
+		await safeWriteJson(filePath, messages)
+	}
 }

@@ -15,6 +15,14 @@ export interface SafeWriteJsonOptions {
 	 * @default false
 	 */
 	prettyPrint?: boolean
+	/**
+	 * When true, `data` is treated as a pre-serialized JSON string and written
+	 * directly to the target file, bypassing JsonStreamStringify.
+	 * This avoids redundant serialization when the caller already has a
+	 * cached JSON string (e.g., from LazyJsonSerializer).
+	 * @default false
+	 */
+	rawString?: boolean
 }
 
 /**
@@ -89,7 +97,13 @@ async function safeWriteJson(filePath: string, data: any, options?: SafeWriteJso
 			`.${path.basename(absoluteFilePath)}.new_${Date.now()}_${Math.random().toString(36).substring(2)}.tmp`,
 		)
 
-		await _streamDataToFile(actualTempNewFilePath, data, options?.prettyPrint)
+		if (options?.rawString && typeof data === "string") {
+			// Pre-serialized JSON string — write directly, bypassing JsonStreamStringify.
+			// This avoids redundant serialization when the caller already has a cached string.
+			await fs.writeFile(actualTempNewFilePath, data, "utf8")
+		} else {
+			await _streamDataToFile(actualTempNewFilePath, data, options?.prettyPrint)
+		}
 
 		// Step 2: Check if the target file exists. If so, rename it to a backup path.
 		try {

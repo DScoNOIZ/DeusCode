@@ -63,18 +63,27 @@ describe("ClineProvider.delegateParentAndOpenChild()", () => {
 
 		// Invariant: parent closed before child creation
 		expect(removeClineFromStack).toHaveBeenCalledTimes(1)
-		// Child task is created with startTask: false and initialStatus: "active"
+		// Child task is created with startTask: false (NO initialStatus — it's saved separately)
 		expect(createTask).toHaveBeenCalledWith("Do something", undefined, parentTask, {
 			initialTodos: [],
-			initialStatus: "active",
 			startTask: false,
 		})
 
-		// Metadata persistence - parent gets "delegated" status (child status is set at creation via initialStatus)
-		expect(updateTaskHistory).toHaveBeenCalledTimes(1)
+		// Two metadata writes: child "active" first, then parent "delegated"
+		expect(updateTaskHistory).toHaveBeenCalledTimes(2)
 
-		// Parent set to "delegated"
-		const parentSaved = updateTaskHistory.mock.calls[0][0]
+		// 1st call: child status set to "active" BEFORE parent delegation
+		const childSaved = updateTaskHistory.mock.calls[0][0]
+		expect(childSaved).toEqual(
+			expect.objectContaining({
+				id: "child-1",
+				status: "active",
+				parentTaskId: "parent-1",
+			}),
+		)
+
+		// 2nd call: parent set to "delegated"
+		const parentSaved = updateTaskHistory.mock.calls[1][0]
 		expect(parentSaved).toEqual(
 			expect.objectContaining({
 				id: "parent-1",
@@ -142,8 +151,8 @@ describe("ClineProvider.delegateParentAndOpenChild()", () => {
 			mode: "code",
 		})
 
-		// Verify ordering: createTask → updateTaskHistory → child.start
-		expect(callOrder).toEqual(["createTask", "updateTaskHistory", "child.start"])
+		// Verify ordering: createTask → updateTaskHistory(child) → updateTaskHistory(parent) → child.start
+		expect(callOrder).toEqual(["createTask", "updateTaskHistory", "updateTaskHistory", "child.start"])
 	})
 
 	it("rolls back the paused child and restores the parent when metadata persistence fails", async () => {

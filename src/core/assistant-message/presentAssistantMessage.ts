@@ -9,7 +9,7 @@ import { customToolRegistry } from "@roo-code/core"
 import { t } from "../../i18n"
 
 import { defaultModeSlug, getModeBySlug } from "../../shared/modes"
-import type { ToolParamName, ToolResponse, ToolUse, McpToolUse } from "../../shared/tools"
+import type { ToolResponse, ToolUse, McpToolUse } from "../../shared/tools"
 
 import { AskIgnoredError } from "../task/AskIgnoredError"
 import { Task } from "../task/Task"
@@ -28,7 +28,7 @@ import { useMcpToolTool } from "../tools/UseMcpToolTool"
 import { accessMcpResourceTool } from "../tools/accessMcpResourceTool"
 import { askFollowupQuestionTool } from "../tools/AskFollowupQuestionTool"
 import { switchModeTool } from "../tools/SwitchModeTool"
-import { attemptCompletionTool, AttemptCompletionCallbacks } from "../tools/AttemptCompletionTool"
+import { attemptCompletionTool } from "../tools/AttemptCompletionTool"
 import { newTaskTool } from "../tools/NewTaskTool"
 import { updateTodoListTool } from "../tools/UpdateTodoListTool"
 import { runSlashCommandTool } from "../tools/RunSlashCommandTool"
@@ -40,7 +40,107 @@ import { codebaseSearchTool } from "../tools/CodebaseSearchTool"
 
 import { formatResponse } from "../prompts/responses"
 import { sanitizeToolUseId } from "../../utils/tool-id"
-import { info, warn, error } from "../tools/ref/superDebug"
+import { info, error } from "../tools/ref/superDebug"
+
+// ============================================================
+// Static tool handler map — replaces runtime switch dispatch
+// ============================================================
+
+async function checkpointAndHandle(cline: Task, block: any, callbacks: any, tool: any): Promise<void> {
+	await checkpointSaveAndMark(cline)
+	await tool.handle(cline, block, callbacks)
+}
+
+async function handleSimple(cline: Task, block: any, callbacks: any, tool: any): Promise<void> {
+	await tool.handle(cline, block, callbacks)
+}
+
+/** Pre-computed tool handler map for O(1) dispatch. */
+const toolHandlers: Record<string, (c: Task, b: any, cb: any) => Promise<void>> = {
+	write_to_file: (c, b, cb) => checkpointAndHandle(c, b, cb, writeToFileTool),
+	update_todo_list: (c, b, cb) => handleSimple(c, b, cb, updateTodoListTool),
+	apply_diff: (c, b, cb) => checkpointAndHandle(c, b, cb, applyDiffToolClass),
+	edit: (c, b, cb) => checkpointAndHandle(c, b, cb, editTool),
+	search_and_replace: (c, b, cb) => checkpointAndHandle(c, b, cb, editTool),
+	search_replace: (c, b, cb) => checkpointAndHandle(c, b, cb, searchReplaceTool),
+	edit_file: (c, b, cb) => checkpointAndHandle(c, b, cb, editFileTool),
+	apply_patch: (c, b, cb) => checkpointAndHandle(c, b, cb, applyPatchTool),
+	read_file: (c, b, cb) => handleSimple(c, b, cb, readFileTool),
+	list_files: (c, b, cb) => handleSimple(c, b, cb, listFilesTool),
+	codebase_search: (c, b, cb) => handleSimple(c, b, cb, codebaseSearchTool),
+	search_files: (c, b, cb) => handleSimple(c, b, cb, searchFilesTool),
+	execute_command: (c, b, cb) => handleSimple(c, b, cb, executeCommandTool),
+	read_command_output: (c, b, cb) => handleSimple(c, b, cb, readCommandOutputTool),
+	use_mcp_tool: (c, b, cb) => handleSimple(c, b, cb, useMcpToolTool),
+	access_mcp_resource: (c, b, cb) => handleSimple(c, b, cb, accessMcpResourceTool),
+	ask_followup_question: (c, b, cb) => handleSimple(c, b, cb, askFollowupQuestionTool),
+	switch_mode: (c, b, cb) => handleSimple(c, b, cb, switchModeTool),
+	new_task: async (c, b, cb) => {
+		await checkpointAndHandle(c, b, { ...cb, toolCallId: b.id }, newTaskTool)
+	},
+	attempt_completion: async (c, b, cb) => {
+		await attemptCompletionTool.handle(c, b, {
+			askApproval: cb.askApproval,
+			handleError: cb.handleError,
+			pushToolResult: cb.pushToolResult,
+			askFinishSubTaskApproval: cb.askFinishSubTaskApproval,
+			toolDescription: cb.toolDescription,
+		})
+	},
+	run_slash_command: (c, b, cb) => handleSimple(c, b, cb, runSlashCommandTool),
+	skill: (c, b, cb) => handleSimple(c, b, cb, skillTool),
+	generate_image: (c, b, cb) => checkpointAndHandle(c, b, cb, generateImageTool),
+}
+
+/** Pre-computed tool description map for O(1) lookup. */
+const toolDescriptionMap: Record<string, (block: any, customModes?: any) => string> = {
+	execute_command: (block) => `[${block.name} for '${block.params.command}']`,
+	read_file: (block) => {
+		if (block.nativeArgs) {
+			return readFileTool.getReadFileToolDescription(block.name, block.nativeArgs)
+		}
+		return readFileTool.getReadFileToolDescription(block.name, block.params)
+	},
+	write_to_file: (block) => `[${block.name} for '${block.params.path}']`,
+	apply_diff: (block) =>
+		block.params?.path ? `[${block.name} for '${block.params.path}']` : `[${block.name}]`,
+	search_files: (block) =>
+		`[${block.name} for '${block.params.regex}'${
+			block.params.file_pattern ? ` in '${block.params.file_pattern}'` : ""
+		}]`,
+	edit: (block) => `[${block.name} for '${block.params.file_path}']`,
+	search_and_replace: (block) => `[${block.name} for '${block.params.file_path}']`,
+	search_replace: (block) => `[${block.name} for '${block.params.file_path}']`,
+	edit_file: (block) => `[${block.name} for '${block.params.file_path}']`,
+	apply_patch: () => "[apply_patch]",
+	list_files: (block) => `[${block.name} for '${block.params.path}']`,
+	use_mcp_tool: (block) => `[${block.name} for '${block.params.server_name}']`,
+	access_mcp_resource: (block) => `[${block.name} for '${block.params.server_name}']`,
+	ask_followup_question: (block) => `[${block.name} for '${block.params.question}']`,
+	attempt_completion: () => "[attempt_completion]",
+	switch_mode: (block) =>
+		`[${block.name} to '${block.params.mode_slug}'${
+			block.params.reason ? ` because: ${block.params.reason}` : ""
+		}]`,
+	codebase_search: (block) => `[${block.name} for '${block.params.query}']`,
+	read_command_output: (block) => `[${block.name} for '${block.params.artifact_id}']`,
+	update_todo_list: () => "[update_todo_list]",
+	new_task: (block, customModes) => {
+		const mode = block.params.mode ?? defaultModeSlug
+		const message = block.params.message ?? "(no message)"
+		const modeName = getModeBySlug(mode, customModes)?.name ?? mode
+		return `[${block.name} in ${modeName} mode: '${message}']`
+	},
+	run_slash_command: (block) =>
+		`[${block.name} for '${block.params.command}'${
+			block.params.args ? ` with args: ${block.params.args}` : ""
+		}]`,
+	skill: (block) =>
+		`[${block.name} for '${block.params.skill}'${
+			block.params.args ? ` with args: ${block.params.args}` : ""
+		}]`,
+	generate_image: (block) => `[${block.name} for '${block.params.path}']`,
+}
 
 /**
  * Processes and presents assistant message content to the user interface.
@@ -60,6 +160,8 @@ import { info, warn, error } from "../tools/ref/superDebug"
  */
 
 export async function presentAssistantMessage(cline: Task) {
+	performance.mark("presentAssistantMessage:start")
+
 	if (cline.abort) {
 		return
 	}
@@ -324,67 +426,11 @@ export async function presentAssistantMessage(cline: Task) {
 			const { mode, customModes, experiments: stateExperiments, disabledTools } = state ?? {}
 
 			const toolDescription = (): string => {
-				switch (block.name) {
-					case "execute_command":
-						return `[${block.name} for '${block.params.command}']`
-					case "read_file":
-						// Prefer native typed args when available; fall back to legacy params
-						// Check if nativeArgs exists (native protocol)
-						if (block.nativeArgs) {
-							return readFileTool.getReadFileToolDescription(block.name, block.nativeArgs)
-						}
-						return readFileTool.getReadFileToolDescription(block.name, block.params)
-					case "write_to_file":
-						return `[${block.name} for '${block.params.path}']`
-					case "apply_diff":
-						// Native-only: tool args are structured (no XML payloads).
-						return block.params?.path ? `[${block.name} for '${block.params.path}']` : `[${block.name}]`
-					case "search_files":
-						return `[${block.name} for '${block.params.regex}'${
-							block.params.file_pattern ? ` in '${block.params.file_pattern}'` : ""
-						}]`
-					case "edit":
-					case "search_and_replace":
-						return `[${block.name} for '${block.params.file_path}']`
-					case "search_replace":
-						return `[${block.name} for '${block.params.file_path}']`
-					case "edit_file":
-						return `[${block.name} for '${block.params.file_path}']`
-					case "apply_patch":
-						return `[${block.name}]`
-					case "list_files":
-						return `[${block.name} for '${block.params.path}']`
-					case "use_mcp_tool":
-						return `[${block.name} for '${block.params.server_name}']`
-					case "access_mcp_resource":
-						return `[${block.name} for '${block.params.server_name}']`
-					case "ask_followup_question":
-						return `[${block.name} for '${block.params.question}']`
-					case "attempt_completion":
-						return `[${block.name}]`
-					case "switch_mode":
-						return `[${block.name} to '${block.params.mode_slug}'${block.params.reason ? ` because: ${block.params.reason}` : ""}]`
-					case "codebase_search":
-						return `[${block.name} for '${block.params.query}']`
-					case "read_command_output":
-						return `[${block.name} for '${block.params.artifact_id}']`
-					case "update_todo_list":
-						return `[${block.name}]`
-					case "new_task": {
-						const mode = block.params.mode ?? defaultModeSlug
-						const message = block.params.message ?? "(no message)"
-						const modeName = getModeBySlug(mode, customModes)?.name ?? mode
-						return `[${block.name} in ${modeName} mode: '${message}']`
-					}
-					case "run_slash_command":
-						return `[${block.name} for '${block.params.command}'${block.params.args ? ` with args: ${block.params.args}` : ""}]`
-					case "skill":
-						return `[${block.name} for '${block.params.skill}'${block.params.args ? ` with args: ${block.params.args}` : ""}]`
-					case "generate_image":
-						return `[${block.name} for '${block.params.path}']`
-					default:
-						return `[${block.name}]`
+				const descFn = toolDescriptionMap[block.name]
+				if (descFn) {
+					return descFn(block, customModes)
 				}
+				return `[${block.name}]`
 			}
 
 			if (cline.didRejectTool) {
@@ -677,246 +723,81 @@ export async function presentAssistantMessage(cline: Task) {
 
 			info("PRESENT", "Tool call presented", { name: block.name, blockId: toolCallId })
 
-			switch (block.name) {
-				case "write_to_file":
-					await checkpointSaveAndMark(cline)
-					await writeToFileTool.handle(cline, block as ToolUse<"write_to_file">, {
-						askApproval,
-						handleError,
-						pushToolResult,
-					})
-					break
-				case "update_todo_list":
-					await updateTodoListTool.handle(cline, block as ToolUse<"update_todo_list">, {
-						askApproval,
-						handleError,
-						pushToolResult,
-					})
-					break
-				case "apply_diff":
-					await checkpointSaveAndMark(cline)
-					await applyDiffToolClass.handle(cline, block as ToolUse<"apply_diff">, {
-						askApproval,
-						handleError,
-						pushToolResult,
-					})
-					break
-				case "edit":
-				case "search_and_replace":
-					await checkpointSaveAndMark(cline)
-					await editTool.handle(cline, block as ToolUse<"edit">, {
-						askApproval,
-						handleError,
-						pushToolResult,
-					})
-					break
-				case "search_replace":
-					await checkpointSaveAndMark(cline)
-					await searchReplaceTool.handle(cline, block as ToolUse<"search_replace">, {
-						askApproval,
-						handleError,
-						pushToolResult,
-					})
-					break
-				case "edit_file":
-					await checkpointSaveAndMark(cline)
-					await editFileTool.handle(cline, block as ToolUse<"edit_file">, {
-						askApproval,
-						handleError,
-						pushToolResult,
-					})
-					break
-				case "apply_patch":
-					await checkpointSaveAndMark(cline)
-					await applyPatchTool.handle(cline, block as ToolUse<"apply_patch">, {
-						askApproval,
-						handleError,
-						pushToolResult,
-					})
-					break
-				case "read_file":
-					// Type assertion is safe here because we're in the "read_file" case
-					await readFileTool.handle(cline, block as ToolUse<"read_file">, {
-						askApproval,
-						handleError,
-						pushToolResult,
-					})
-					break
-				case "list_files":
-					await listFilesTool.handle(cline, block as ToolUse<"list_files">, {
-						askApproval,
-						handleError,
-						pushToolResult,
-					})
-					break
-				case "codebase_search":
-					await codebaseSearchTool.handle(cline, block as ToolUse<"codebase_search">, {
-						askApproval,
-						handleError,
-						pushToolResult,
-					})
-					break
-				case "search_files":
-					await searchFilesTool.handle(cline, block as ToolUse<"search_files">, {
-						askApproval,
-						handleError,
-						pushToolResult,
-					})
-					break
-				case "execute_command":
-					await executeCommandTool.handle(cline, block as ToolUse<"execute_command">, {
-						askApproval,
-						handleError,
-						pushToolResult,
-					})
-					break
-				case "read_command_output":
-					await readCommandOutputTool.handle(cline, block as ToolUse<"read_command_output">, {
-						askApproval,
-						handleError,
-						pushToolResult,
-					})
-					break
-				case "use_mcp_tool":
-					await useMcpToolTool.handle(cline, block as ToolUse<"use_mcp_tool">, {
-						askApproval,
-						handleError,
-						pushToolResult,
-					})
-					break
-				case "access_mcp_resource":
-					await accessMcpResourceTool.handle(cline, block as ToolUse<"access_mcp_resource">, {
-						askApproval,
-						handleError,
-						pushToolResult,
-					})
-					break
-				case "ask_followup_question":
-					await askFollowupQuestionTool.handle(cline, block as ToolUse<"ask_followup_question">, {
-						askApproval,
-						handleError,
-						pushToolResult,
-					})
-					break
-				case "switch_mode":
-					await switchModeTool.handle(cline, block as ToolUse<"switch_mode">, {
-						askApproval,
-						handleError,
-						pushToolResult,
-					})
-					break
-				case "new_task":
-					await checkpointSaveAndMark(cline)
-					await newTaskTool.handle(cline, block as ToolUse<"new_task">, {
-						askApproval,
-						handleError,
-						pushToolResult,
-						toolCallId: block.id,
-					})
-					break
-				case "attempt_completion": {
-					const completionCallbacks: AttemptCompletionCallbacks = {
-						askApproval,
-						handleError,
-						pushToolResult,
-						askFinishSubTaskApproval,
-						toolDescription,
-					}
-					await attemptCompletionTool.handle(
-						cline,
-						block as ToolUse<"attempt_completion">,
-						completionCallbacks,
-					)
+			const callbacks = {
+				askApproval,
+				handleError,
+				pushToolResult,
+				askFinishSubTaskApproval,
+				toolDescription,
+			}
+
+			const handler = toolHandlers[block.name]
+			if (handler) {
+				await handler(cline, block, callbacks)
+			} else {
+				// Handle unknown/invalid tool names OR custom tools
+				// This is critical for native tool calling where every tool_use MUST have a tool_result
+
+				// CRITICAL: Don't process partial blocks for unknown tools - just let them stream in.
+				// If we try to show errors for partial blocks, we'd show the error on every streaming chunk,
+				// creating a loop that appears to freeze the extension. Only handle complete blocks.
+				if (block.partial) {
 					break
 				}
-				case "run_slash_command":
-					await runSlashCommandTool.handle(cline, block as ToolUse<"run_slash_command">, {
-						askApproval,
-						handleError,
-						pushToolResult,
-					})
-					break
-				case "skill":
-					await skillTool.handle(cline, block as ToolUse<"skill">, {
-						askApproval,
-						handleError,
-						pushToolResult,
-					})
-					break
-				case "generate_image":
-					await checkpointSaveAndMark(cline)
-					await generateImageTool.handle(cline, block as ToolUse<"generate_image">, {
-						askApproval,
-						handleError,
-						pushToolResult,
-					})
-					break
-				default: {
-					// Handle unknown/invalid tool names OR custom tools
-					// This is critical for native tool calling where every tool_use MUST have a tool_result
 
-					// CRITICAL: Don't process partial blocks for unknown tools - just let them stream in.
-					// If we try to show errors for partial blocks, we'd show the error on every streaming chunk,
-					// creating a loop that appears to freeze the extension. Only handle complete blocks.
-					if (block.partial) {
-						break
-					}
+				const customTool = stateExperiments?.customTools ? customToolRegistry.get(block.name) : undefined
 
-					const customTool = stateExperiments?.customTools ? customToolRegistry.get(block.name) : undefined
+				if (customTool) {
+					try {
+						let customToolArgs
 
-					if (customTool) {
-						try {
-							let customToolArgs
-
-							if (customTool.parameters) {
-								try {
-									customToolArgs = customTool.parameters.parse(block.nativeArgs || block.params || {})
-								} catch (parseParamsError) {
-									const message = `Custom tool "${block.name}" argument validation failed: ${parseParamsError.message}`
-									console.error(message)
-									cline.consecutiveMistakeCount++
-									await cline.say("error", message)
-									pushToolResult(formatResponse.toolError(message))
-									break
-								}
+						if (customTool.parameters) {
+							try {
+								customToolArgs = customTool.parameters.parse(block.nativeArgs || block.params || {})
+							} catch (parseParamsError) {
+								const message = `Custom tool "${block.name}" argument validation failed: ${parseParamsError.message}`
+								console.error(message)
+								cline.consecutiveMistakeCount++
+								await cline.say("error", message)
+								pushToolResult(formatResponse.toolError(message))
+								break
 							}
-
-							const result = await customTool.execute(customToolArgs, {
-								mode: mode ?? defaultModeSlug,
-								task: cline,
-							})
-
-							console.log(
-								`${customTool.name}.execute(): ${JSON.stringify(customToolArgs)} -> ${JSON.stringify(result)}`,
-							)
-
-							pushToolResult(result)
-							cline.consecutiveMistakeCount = 0
-						} catch (executionError: any) {
-							cline.consecutiveMistakeCount++
-							// Record custom tool error with static name
-							cline.recordToolError("custom_tool", executionError.message)
-							await handleError(`executing custom tool "${block.name}"`, executionError)
 						}
 
-						break
+						const result = await customTool.execute(customToolArgs, {
+							mode: mode ?? defaultModeSlug,
+							task: cline,
+						})
+
+						console.log(
+							`${customTool.name}.execute(): ${JSON.stringify(customToolArgs)} -> ${JSON.stringify(result)}`,
+						)
+
+						pushToolResult(result)
+						cline.consecutiveMistakeCount = 0
+					} catch (executionError: any) {
+						cline.consecutiveMistakeCount++
+						// Record custom tool error with static name
+						cline.recordToolError("custom_tool", executionError.message)
+						await handleError(`executing custom tool "${block.name}"`, executionError)
 					}
 
-					// Not a custom tool - handle as unknown tool error
-					const errorMessage = `Unknown tool "${block.name}". This tool does not exist. Please use one of the available tools.`
-					cline.consecutiveMistakeCount++
-					cline.recordToolError(block.name as ToolName, errorMessage)
-					await cline.say("error", t("tools:unknownToolError", { toolName: block.name }))
-					// Push tool_result directly WITHOUT setting didAlreadyUseTool
-					// This prevents the stream from being interrupted with "Response interrupted by tool use result"
-					cline.pushToolResultToUserContent({
-						type: "tool_result",
-						tool_use_id: sanitizeToolUseId(toolCallId),
-						content: formatResponse.toolError(errorMessage),
-						is_error: true,
-					})
 					break
 				}
+
+				// Not a custom tool - handle as unknown tool error
+				const errorMessage = `Unknown tool "${block.name}". This tool does not exist. Please use one of the available tools.`
+				cline.consecutiveMistakeCount++
+				cline.recordToolError(block.name as ToolName, errorMessage)
+				await cline.say("error", t("tools:unknownToolError", { toolName: block.name }))
+				// Push tool_result directly WITHOUT setting didAlreadyUseTool
+				// This prevents the stream from being interrupted with "Response interrupted by tool use result"
+				cline.pushToolResultToUserContent({
+					type: "tool_result",
+					tool_use_id: sanitizeToolUseId(toolCallId),
+					content: formatResponse.toolError(errorMessage),
+					is_error: true,
+				})
 			}
 
 			break
@@ -976,6 +857,13 @@ export async function presentAssistantMessage(cline: Task) {
 	if (cline.presentAssistantMessageHasPendingUpdates) {
 		presentAssistantMessage(cline)
 	}
+
+	performance.mark("presentAssistantMessage:end")
+	performance.measure(
+		"presentAssistantMessage",
+		"presentAssistantMessage:start",
+		"presentAssistantMessage:end",
+	)
 }
 
 /**

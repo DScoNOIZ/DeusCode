@@ -482,6 +482,11 @@ export class ClineProvider
 	// Removes and destroys the top Cline instance (the current finished task),
 	// activating the previous one (resuming the parent task).
 	async removeClineFromStack(options?: { skipDelegationRepair?: boolean }) {
+		// Сброс mutex делегирования при любом удалении задачи из стека.
+		// Если cancelTask() прерывает делегирование, этот флаг должен быть сброшен,
+		// чтобы следующий new_task мог начать новое делегирование.
+		this.delegationInProgress = false
+
 		if (this.clineStack.length === 0) {
 			return
 		}
@@ -1984,6 +1989,11 @@ export class ClineProvider
 				}
 
 				await collectChildIds(id)
+			}
+
+			// Cleanup cancelledDelegationChildIds for all tasks being deleted
+			for (const taskId of allIdsToDelete) {
+				this.cancelledDelegationChildIds.delete(taskId)
 			}
 
 			// Remove from stack if any of the tasks to delete are in the current task stack
@@ -3523,29 +3533,6 @@ export class ClineProvider
 			}
 			await this.updateTaskHistory(updatedHistory)
 
-			// 7b) Persist delegation metadata to per-task file as fallback
-			// for globalState eviction protection.
-			try {
-				const { saveDelegationMeta } = await import("../task-persistence/delegationMeta")
-				const globalStoragePath = this.contextProxy.globalStorageUri.fsPath
-				await saveDelegationMeta({
-					taskId: parentTaskId,
-					globalStoragePath,
-					meta: {
-						status: "delegated",
-						awaitingChildId: child.taskId,
-						delegatedToId: child.taskId,
-						childIds,
-						completedByChildId: undefined,
-						completionResultSummary: undefined,
-					},
-				})
-			} catch (deMetaErr) {
-				this.log(
-					`[delegateParentAndOpenChild] Failed to persist delegationMeta for ${parentTaskId} (non-fatal): ${(deMetaErr as Error)?.message ?? String(deMetaErr)}`,
-				)
-			}
-
 			// 8) Start the child task now that parent metadata is safely persisted.
 			child.start()
 
@@ -3759,11 +3746,34 @@ export class ClineProvider
 
 			await saveApiMessages({ messages: parentApiMessages as any, taskId: parentTaskId, globalStoragePath })
 
-			// 3) Persist parent metadata before closing the child. If persistence fails,
-			//    the delegated child remains active and can retry completion.
-			const childIds = Array.from(new Set([...(historyItem.childIds ?? []), childTaskId]))
-			const updatedHistory: typeof historyItem = {
-				...historyItem,
+			// 3) TOCTOU-safe parent metadata write: re-read parent from storage immediately
+			//    before writing. Between the initial read (step 1) and this write, the parent's
+			//    delegation state may have changed (e.g., cancelTask() or another instance
+			//    modified it). Using stale data for the write would overwrite legitimate changes.
+			let refreshedParent: { historyItem: HistoryItem }
+			try {
+				refreshedParent = await this.getTaskWithId(parentTaskId)
+			} catch (err) {
+				this.log(
+					`[reopenParentFromDelegation] Parent ${parentTaskId} vanished before metadata write, aborting reopen: ${(err as Error)?.message ?? String(err)}`,
+				)
+				return false
+			}
+			const currentHistory = refreshedParent.historyItem
+
+			// Re-validate: parent must still be delegated to this child
+			if (currentHistory.status !== "delegated" || currentHistory.awaitingChildId !== childTaskId) {
+				this.log(
+					`[reopenParentFromDelegation] Parent ${parentTaskId} changed state during reopen ` +
+						`(status=${currentHistory.status}, awaitingChildId=${currentHistory.awaitingChildId}). ` +
+						`Aborting reopen to prevent data corruption.`,
+				)
+				return false
+			}
+
+			const childIds = Array.from(new Set([...(currentHistory.childIds ?? []), childTaskId]))
+			const updatedHistory: typeof currentHistory = {
+				...currentHistory,
 				status: "active",
 				completedByChildId: childTaskId,
 				completionResultSummary,

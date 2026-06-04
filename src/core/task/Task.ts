@@ -9,7 +9,7 @@ import { AskIgnoredError } from "./AskIgnoredError"
 
 import { Anthropic } from "@anthropic-ai/sdk"
 import OpenAI from "openai"
-import debounce from "lodash.debounce"
+import { debounce } from "es-toolkit/compat"
 import delay from "delay"
 import pWaitFor from "p-wait-for"
 import { serializeError } from "serialize-error"
@@ -109,6 +109,7 @@ import { manageContext, willManageContext } from "../context-management"
 import { ClineProvider } from "../webview/ClineProvider"
 import { MultiSearchReplaceDiffStrategy } from "../diff/strategies/multi-search-replace"
 import {
+	LazyJsonSerializer,
 	type ApiMessage,
 	readApiMessages,
 	saveApiMessages,
@@ -418,6 +419,11 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 	// MessageManager for high-level message operations (lazy initialized)
 	private _messageManager?: MessageManager
+
+	// Lazy JSON serializers — cache JSON.stringify output to avoid redundant
+	// serialization when saving messages that haven't changed.
+	private clineMessagesSerializer = new LazyJsonSerializer<ClineMessage[]>()
+	private apiConversationHistorySerializer = new LazyJsonSerializer<ApiMessage[]>()
 
 	constructor({
 		provider,
@@ -872,6 +878,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				apiConversationHistory: this.apiConversationHistory,
 			}),
 		)
+		this.apiConversationHistorySerializer.markDirty()
 
 		await this.saveApiConversationHistory()
 	}
@@ -882,6 +889,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 	async overwriteApiConversationHistory(newHistory: ApiMessage[]) {
 		this.apiConversationHistory = newHistory
+		this.apiConversationHistorySerializer.markDirty()
 		await this.saveApiConversationHistory()
 	}
 
@@ -949,6 +957,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		const validatedMessage = validateAndFixToolResultIds(userMessage, historyForValidation)
 		const userMessageWithTs = { ...validatedMessage, ts: Date.now() }
 		this.apiConversationHistory.push(userMessageWithTs as ApiMessage)
+		this.apiConversationHistorySerializer.markDirty()
 
 		const saved = await this.saveApiConversationHistory()
 
@@ -970,6 +979,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				messages: structuredClone(this.apiConversationHistory),
 				taskId: this.taskId,
 				globalStoragePath: this.globalStoragePath,
+				preSerialized: this.apiConversationHistorySerializer.serialize(this.apiConversationHistory),
 			})
 			return true
 		} catch (error) {
@@ -1010,6 +1020,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 	private async addToClineMessages(message: ClineMessage) {
 		this.clineMessages.push(message)
+		this.clineMessagesSerializer.markDirty()
 		const provider = this.providerRef.deref()
 		// Avoid resending large, mostly-static fields (notably taskHistory) on every chat message update.
 		// taskHistory is maintained in-memory in the webview and updated via taskHistoryItemUpdated.
@@ -1031,6 +1042,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 	public async overwriteClineMessages(newMessages: ClineMessage[]) {
 		this.clineMessages = newMessages
+		this.clineMessagesSerializer.markDirty()
 		restoreTodoListForTask(this)
 		await this.saveClineMessages()
 
@@ -1045,6 +1057,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	}
 
 	private async updateClineMessage(message: ClineMessage) {
+		this.clineMessagesSerializer.markDirty()
 		const provider = this.providerRef.deref()
 		await provider?.postMessageToWebview({ type: "messageUpdated", clineMessage: message })
 		this.emit(RooCodeEventName.Message, { action: "updated", message })
@@ -1069,6 +1082,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				messages: structuredClone(this.clineMessages),
 				taskId: this.taskId,
 				globalStoragePath: this.globalStoragePath,
+				preSerialized: this.clineMessagesSerializer.serialize(this.clineMessages),
 			})
 
 			if (this._taskApiConfigName === undefined) {
@@ -1899,6 +1913,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 			await this.overwriteClineMessages(modifiedClineMessages)
 			this.clineMessages = await this.getSavedClineMessages()
+			this.clineMessagesSerializer.markDirty()
 
 			// Now present the cline messages to the user and ask if they want to
 			// resume (NOTE: we ran into a bug before where the
@@ -1907,6 +1922,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			// This is important in case the user deletes messages without resuming
 			// the task first.
 			this.apiConversationHistory = await this.getSavedApiConversationHistory()
+			this.apiConversationHistorySerializer.markDirty()
 
 			const lastClineMessage = this.clineMessages
 				.slice()
@@ -3598,6 +3614,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 						if (lastMessage.role === "user") {
 							// Remove the last user message that we added earlier
 							this.apiConversationHistory.pop()
+							this.apiConversationHistorySerializer.markDirty()
 						}
 					}
 

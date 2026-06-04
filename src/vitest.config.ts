@@ -7,6 +7,9 @@ const isWindowsCI = process.platform === "win32" && process.env.CI === "true"
 
 export default defineConfig({
 	test: {
+		benchmark: {
+			enabled: true,
+		},
 		globals: true,
 		setupFiles: ["./vitest.setup.ts"],
 		watch: false,

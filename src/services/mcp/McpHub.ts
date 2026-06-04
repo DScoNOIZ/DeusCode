@@ -448,12 +448,16 @@ export class McpHub {
 	}
 
 	private async cleanupProjectMcpServers(): Promise<void> {
-		// Disconnect and remove all project MCP servers
+		// Disconnect and remove all project MCP servers — parallel (different names)
 		const projectConnections = this.connections.filter((conn) => conn.server.source === "project")
 
-		for (const conn of projectConnections) {
-			await this.deleteConnection(conn.server.name, "project")
-		}
+		await Promise.allSettled(
+			projectConnections.map((conn) =>
+				this.deleteConnection(conn.server.name, "project").catch((err) => {
+					console.error(`[MCP] Failed to delete project connection ${conn.server.name}:`, err)
+				}),
+			),
+		)
 
 		// Clear project servers from the connections list
 		await this.updateServerConnections({}, "project", false)
@@ -1568,15 +1572,19 @@ export class McpHub {
 		const currentNames = new Set(currentConnections.map((conn) => conn.server.name))
 		const newNames = new Set(Object.keys(newServers))
 
-		// Delete removed servers
-		for (const name of currentNames) {
-			if (!newNames.has(name)) {
-				await this.deleteConnection(name, source)
-			}
-		}
+		// Delete removed servers — parallel (different server names are independent)
+		const deleteResults = await Promise.allSettled(
+			Array.from(currentNames)
+				.filter((name) => !newNames.has(name))
+				.map((name) =>
+					this.deleteConnection(name, source).catch((err) => {
+						console.error(`[MCP] Failed to delete connection ${name}:`, err)
+					}),
+				),
+		)
 
-		// Update or add servers
-		for (const [name, config] of Object.entries(newServers)) {
+		// Update or add servers — parallel (each server is independent)
+		const updateTasks = Object.entries(newServers).map(async ([name, config]) => {
 			// Only consider connections that match the current source
 			const currentConnection = this.findConnection(name, source)
 
@@ -1586,7 +1594,7 @@ export class McpHub {
 				validatedConfig = this.validateServerConfig(config, name)
 			} catch (error) {
 				this.showErrorMessage(`Invalid configuration for MCP server "${name}"`, error)
-				continue
+				return
 			}
 
 			if (!currentConnection) {
@@ -1614,6 +1622,16 @@ export class McpHub {
 				}
 			}
 			// If server exists with same config, do nothing
+		})
+
+		const updateResults = await Promise.allSettled(updateTasks)
+		// Log any rejected promises (should not happen since errors are caught internally,
+		// but this is a safety net)
+		for (const [i, result] of updateResults.entries()) {
+			if (result.status === "rejected") {
+				const serverName = Object.keys(newServers)[i]
+				console.error(`[MCP] Server ${serverName} update failed:`, result.reason)
+			}
 		}
 		await this.notifyWebviewOfServerChanges()
 		if (manageConnectingState) {
@@ -1752,11 +1770,15 @@ export class McpHub {
 		// Check if MCP is globally enabled
 		const mcpEnabled = await this.isMcpEnabled()
 		if (!mcpEnabled) {
-			// Clear all existing connections
+			// Clear all existing connections — parallel
 			const existingConnections = [...this.connections]
-			for (const conn of existingConnections) {
-				await this.deleteConnection(conn.server.name, conn.server.source)
-			}
+			await Promise.allSettled(
+				existingConnections.map((conn) =>
+					this.deleteConnection(conn.server.name, conn.server.source).catch((err) => {
+						console.error(`[MCP] Failed to delete connection ${conn.server.name}:`, err)
+					}),
+				),
+			)
 
 			// Still initialize servers to track them, but they won't connect
 			await this.initializeMcpServers("global")
@@ -1793,11 +1815,15 @@ export class McpHub {
 				}
 			}
 
-			// Clear all existing connections first
+			// Clear all existing connections first — parallel
 			const existingConnections = [...this.connections]
-			for (const conn of existingConnections) {
-				await this.deleteConnection(conn.server.name, conn.server.source)
-			}
+			await Promise.allSettled(
+				existingConnections.map((conn) =>
+					this.deleteConnection(conn.server.name, conn.server.source).catch((err) => {
+						console.error(`[MCP] Failed to delete connection ${conn.server.name}:`, err)
+					}),
+				),
+			)
 
 			// Re-initialize all servers from scratch
 			// This ensures proper initialization including fetching tools, resources, etc.
@@ -2409,20 +2435,33 @@ export class McpHub {
 	 */
 	async handleMcpEnabledChange(enabled: boolean): Promise<void> {
 		if (!enabled) {
-			// If MCP is being disabled, disconnect all servers with error handling
+			// If MCP is being disabled, disconnect all servers — parallel (different names)
 			const existingConnections = [...this.connections]
 			const disconnectionErrors: Array<{ serverName: string; error: string }> = []
 
-			for (const conn of existingConnections) {
-				try {
-					await this.deleteConnection(conn.server.name, conn.server.source)
-				} catch (error) {
-					const errorMessage = error instanceof Error ? error.message : String(error)
+			const results = await Promise.allSettled(
+				existingConnections.map((conn) =>
+					this.deleteConnection(conn.server.name, conn.server.source).catch((error) => {
+						const errorMessage = error instanceof Error ? error.message : String(error)
+						disconnectionErrors.push({
+							serverName: conn.server.name,
+							error: errorMessage,
+						})
+						console.error(`Failed to disconnect MCP server ${conn.server.name}: ${errorMessage}`)
+					}),
+				),
+			)
+
+			// Also catch unhandled rejections at the top level
+			for (const [i, result] of results.entries()) {
+				if (result.status === "rejected") {
+					const serverName = existingConnections[i].server.name
+					const errorMessage = result.reason instanceof Error ? result.reason.message : String(result.reason)
 					disconnectionErrors.push({
-						serverName: conn.server.name,
+						serverName,
 						error: errorMessage,
 					})
-					console.error(`Failed to disconnect MCP server ${conn.server.name}: ${errorMessage}`)
+					console.error(`Failed to disconnect MCP server ${serverName}: ${errorMessage}`)
 				}
 			}
 
@@ -2488,13 +2527,13 @@ export class McpHub {
 
 		this.removeAllFileWatchers()
 
-		for (const connection of this.connections) {
-			try {
-				await this.deleteConnection(connection.server.name, connection.server.source)
-			} catch (error) {
-				console.error(`Failed to close connection for ${connection.server.name}:`, error)
-			}
-		}
+		await Promise.allSettled(
+			this.connections.map((connection) =>
+				this.deleteConnection(connection.server.name, connection.server.source).catch((error) => {
+					console.error(`Failed to close connection for ${connection.server.name}:`, error)
+				}),
+			),
+		)
 
 		this.connections = []
 

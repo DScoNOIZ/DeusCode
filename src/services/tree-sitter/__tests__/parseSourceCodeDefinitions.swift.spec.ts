@@ -40,7 +40,8 @@ describe("parseSourceCodeDefinitionsForFile with Swift", () => {
 	let warmupTime: number = 0
 
 	// Run once before all tests to parse the Swift code
-	// Timeout: 60s because first query.captures() warmup takes ~22-24s
+	// Timeout: 120s because first query.captures() warmup takes ~22-24s
+	// and under parallel turbo load it can take even longer
 	beforeAll(async () => {
 		const { Parser, Language } = await initializeTreeSitter()
 
@@ -56,7 +57,7 @@ describe("parseSourceCodeDefinitionsForFile with Swift", () => {
 		parsedResult = await testParseSourceCodeDefinitions("/test/file.swift", sampleSwiftContent, testOptions)
 		const parseTime = performance.now() - parseStart
 		infoLog(`Actual parse definitions took ${parseTime.toFixed(0)}ms`)
-	}, 60_000)
+	}, 120_000)
 
 	beforeEach(() => {
 		vi.clearAllMocks()
